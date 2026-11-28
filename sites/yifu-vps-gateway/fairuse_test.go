@@ -210,6 +210,72 @@ func TestAnomalyDetectorsCatchRelayMultiUAAndSameUAMultiKeyRotation(t *testing.T
 	}
 }
 
+func TestPromptFingerprintIgnoresShortCommonPrompt(t *testing.T) {
+	if got := extractPromptFingerprint([]byte(`{"instructions":"You are a helpful assistant."}`)); got != "" {
+		t.Fatalf("short common prompt produced fingerprint %q", got)
+	}
+	longPrompt := strings.Repeat("Use the user's project context carefully and follow the requested output format. ", 3)
+	if got := extractPromptFingerprint([]byte(`{"instructions":"` + longPrompt + `"}`)); got == "" {
+		t.Fatal("long custom instructions did not produce a fingerprint")
+	}
+}
+
+func TestPromptFingerprintMultiKeyClusterAcrossIPsMergesPersonQuota(t *testing.T) {
+	cfg := testFairUseConfig(t)
+	cfg.personDailyReqs = 100
+	cfg.keyDailyReqs = 100
+	cfg.promptClusterMinReqs = 15
+	cfg.promptClusterDistinctKeys = 3
+	now := time.Date(2026, 11, 26, 20, 0, 0, 0, beijingLoc)
+	fg := newFairUseGuard(cfg, func() time.Time { return now })
+	defer fg.Close()
+
+	const promptFP = "0123456789abcdef"
+	ips := []string{"203.0.113.10", "198.51.100.10", "192.0.2.10"}
+	keys := []string{"sk-prompt-a", "sk-prompt-b", "sk-prompt-c"}
+	for i := 0; i < 15; i++ {
+		req := fg.BuildRequest(makeTestReq(ips[i%len(ips)], keys[i%len(keys)], "OpenAI/Python 2.1", "/v1/chat/completions"))
+		req.PromptFP = promptFP
+		dec := fg.Admit(req)
+		if i < 14 && !dec.Allowed {
+			t.Fatalf("request %d unexpectedly denied: %+v", i, dec)
+		}
+		if i == 14 && (dec.Allowed || dec.Code != "prompt_cluster_limit") {
+			t.Fatalf("15th request should trigger prompt cluster, got %+v", dec)
+		}
+	}
+
+	fg.mu.Lock()
+	if len(fg.keyCluster) != 3 || fg.clusters["cluster:"+promptFP] == nil {
+		t.Fatalf("prompt cluster binding missing: keys=%v clusters=%v", fg.keyCluster, fg.clusters)
+	}
+	var found bool
+	for _, alert := range fg.alerts {
+		if alert.Kind == "prompt_fp_multi_key" {
+			found = true
+			break
+		}
+	}
+	fg.mu.Unlock()
+	if !found {
+		t.Fatal("prompt_fp_multi_key alert not recorded")
+	}
+
+	now = now.Add(cfg.promptClusterThrottleTTL + time.Second)
+	req := fg.BuildRequest(makeTestReq(ips[0], keys[0], "OpenAI/Python 2.1", "/v1/chat/completions"))
+	req.PromptFP = promptFP
+	if dec := fg.Admit(req); !dec.Allowed {
+		t.Fatalf("cluster request after cooldown should be admitted: %+v", dec)
+	}
+	fg.RecordOutcome(req, UsageReport{StatusCode: 200, HasExactUsage: true, InputTokens: 100, OutputTokens: 25})
+	fg.mu.Lock()
+	clusterUsed := fg.clusters["cluster:"+promptFP].EqTokens
+	fg.mu.Unlock()
+	if clusterUsed != 200 {
+		t.Fatalf("cluster eq tokens=%d want 200", clusterUsed)
+	}
+}
+
 func TestPerIPConcurrencyLimitPreventsMultiKeySlotHogging(t *testing.T) {
 	g := newGateWithConfig(gateConfig{
 		maxActive:   10,
@@ -322,6 +388,17 @@ func TestStreamingUsageTapExtractsOpenAIAnthropicGeminiAndEnforcesEndToEnd(t *te
 	fg.mu.Lock()
 	gemUsed := fg.persons["198.51.100.7|agy-cli"].EqTokens
 	fg.mu.Unlock()
+	if gemUsed == 0 {
+		until(t, func() bool {
+			fg.mu.Lock()
+			defer fg.mu.Unlock()
+			c := fg.persons["198.51.100.7|agy-cli"]
+			return c != nil && c.EqTokens == 23_000
+		})
+		fg.mu.Lock()
+		gemUsed = fg.persons["198.51.100.7|agy-cli"].EqTokens
+		fg.mu.Unlock()
+	}
 	if gemUsed != 23_000 {
 		t.Fatalf("gemini eq tokens = %d, want 23000", gemUsed)
 	}

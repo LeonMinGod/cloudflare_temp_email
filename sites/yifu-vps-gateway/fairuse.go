@@ -42,18 +42,22 @@ type fairUseConfig struct {
 	ipDailyEqTokens     int64
 
 	// Anomaly detection thresholds
-	relayUAWindow        time.Duration
-	relayDistinctUAs     int
-	relayMinReqs         int
-	relayQuarantineTTL   time.Duration
-	multiKeyWindow       time.Duration
-	multiKeyDistinctKeys int
-	multiKeyMinReqs      int
-	multiKeyMinEqTokens  int64
-	sameUAMultiKeyWindow time.Duration
-	sameUAMultiKeyCount  int
-	sameUAMultiKeyReqs   int
-	sameUAThrottleTTL    time.Duration
+	relayUAWindow             time.Duration
+	relayDistinctUAs          int
+	relayMinReqs              int
+	relayQuarantineTTL        time.Duration
+	multiKeyWindow            time.Duration
+	multiKeyDistinctKeys      int
+	multiKeyMinReqs           int
+	multiKeyMinEqTokens       int64
+	sameUAMultiKeyWindow      time.Duration
+	sameUAMultiKeyCount       int
+	sameUAMultiKeyReqs        int
+	sameUAThrottleTTL         time.Duration
+	promptClusterWindow       time.Duration
+	promptClusterDistinctKeys int
+	promptClusterMinReqs      int
+	promptClusterThrottleTTL  time.Duration
 
 	// Persistence & exemptions
 	stateFile     string
@@ -67,25 +71,29 @@ func defaultFairUseConfig() fairUseConfig {
 	return fairUseConfig{
 		enabled: true,
 
-		personDailyReqs:     500,
-		personDailyEqTokens: 30_000_000,
-		keyDailyReqs:        500,
-		keyDailyEqTokens:    30_000_000,
-		ipDailyReqs:         1250,
-		ipDailyEqTokens:     75_000_000,
+		personDailyReqs:     1500,
+		personDailyEqTokens: 100_000_000,
+		keyDailyReqs:        1500,
+		keyDailyEqTokens:    100_000_000,
+		ipDailyReqs:         3500,
+		ipDailyEqTokens:     250_000_000,
 
-		relayUAWindow:        time.Hour,
-		relayDistinctUAs:     5,
-		relayMinReqs:         20,
-		relayQuarantineTTL:   time.Hour,
-		multiKeyWindow:       15 * time.Minute,
-		multiKeyDistinctKeys: 3,
-		multiKeyMinReqs:      60,
-		multiKeyMinEqTokens:  10_000_000,
-		sameUAMultiKeyWindow: 30 * time.Minute,
-		sameUAMultiKeyCount:  3,
-		sameUAMultiKeyReqs:   20,
-		sameUAThrottleTTL:    5 * time.Minute,
+		relayUAWindow:             time.Hour,
+		relayDistinctUAs:          5,
+		relayMinReqs:              20,
+		relayQuarantineTTL:        time.Hour,
+		multiKeyWindow:            15 * time.Minute,
+		multiKeyDistinctKeys:      3,
+		multiKeyMinReqs:           60,
+		multiKeyMinEqTokens:       10_000_000,
+		sameUAMultiKeyWindow:      30 * time.Minute,
+		sameUAMultiKeyCount:       3,
+		sameUAMultiKeyReqs:        20,
+		sameUAThrottleTTL:         5 * time.Minute,
+		promptClusterWindow:       15 * time.Minute,
+		promptClusterDistinctKeys: 3,
+		promptClusterMinReqs:      15,
+		promptClusterThrottleTTL:  5 * time.Minute,
 
 		stateFile:     "/opt/yifu-cpa/data/fairuse_state.json",
 		alertsFile:    "/opt/yifu-cpa/data/fairuse_alerts.json",
@@ -147,6 +155,10 @@ func loadFairUseConfig() fairUseConfig {
 	cfg.multiKeyDistinctKeys = envInt("YIFU_FAIRUSE_MULTI_KEY_THRESHOLD", cfg.multiKeyDistinctKeys, 2)
 	cfg.multiKeyMinReqs = envInt("YIFU_FAIRUSE_MULTI_KEY_MIN_REQS", cfg.multiKeyMinReqs, 1)
 	cfg.multiKeyMinEqTokens = envInt64("YIFU_FAIRUSE_MULTI_KEY_MIN_TOKENS", cfg.multiKeyMinEqTokens, 1000)
+	cfg.promptClusterWindow = envDuration("YIFU_FAIRUSE_PROMPT_CLUSTER_WINDOW", cfg.promptClusterWindow)
+	cfg.promptClusterDistinctKeys = envInt("YIFU_FAIRUSE_PROMPT_CLUSTER_KEYS", cfg.promptClusterDistinctKeys, 2)
+	cfg.promptClusterMinReqs = envInt("YIFU_FAIRUSE_PROMPT_CLUSTER_MIN_REQS", cfg.promptClusterMinReqs, 1)
+	cfg.promptClusterThrottleTTL = envDuration("YIFU_FAIRUSE_PROMPT_CLUSTER_TTL", cfg.promptClusterThrottleTTL)
 	if v := strings.TrimSpace(os.Getenv("YIFU_FAIRUSE_STATE_FILE")); v != "" {
 		cfg.stateFile = v
 	}
@@ -390,6 +402,7 @@ type fairUsePersisted struct {
 	Persons      map[string]*usageCounters `json:"persons"`
 	Keys         map[string]*usageCounters `json:"keys"`
 	IPs          map[string]*usageCounters `json:"ips"`
+	Clusters     map[string]*usageCounters `json:"clusters,omitempty"`
 }
 
 type fairUseAlertsFile struct {
@@ -413,6 +426,11 @@ type ipKeyTrack struct {
 	uaReqs map[string][]time.Time
 }
 
+type promptKeyTrack struct {
+	reqTimes []time.Time
+	keyTimes map[string][]time.Time
+}
+
 type FairUseDecision struct {
 	Allowed       bool
 	Code          string
@@ -430,6 +448,7 @@ type FairUseRequest struct {
 	IP        clientIPInfo
 	UAFamily  string
 	PersonKey string
+	PromptFP  string
 	Exempt    bool
 }
 
@@ -443,18 +462,21 @@ type FairUseGuard struct {
 	persons      map[string]*usageCounters
 	keys         map[string]*usageCounters
 	ips          map[string]*usageCounters
+	clusters     map[string]*usageCounters
 
 	// Short-window anomaly detectors (ephemeral, bounded)
-	keyUAs map[string]*keyUATrack
-	ipKeys map[string]*ipKeyTrack
+	keyUAs     map[string]*keyUATrack
+	ipKeys     map[string]*ipKeyTrack
+	promptKeys map[string]*promptKeyTrack
+	keyCluster map[string]string
 
-	alerts       []FairUseAlert
-	alertDedup   map[string]time.Time
-	dirtyState   bool
-	dirtyAlerts  bool
-	stopCh       chan struct{}
-	stopOnce     sync.Once
-	flushDoneCh  chan struct{}
+	alerts      []FairUseAlert
+	alertDedup  map[string]time.Time
+	dirtyState  bool
+	dirtyAlerts bool
+	stopCh      chan struct{}
+	stopOnce    sync.Once
+	flushDoneCh chan struct{}
 }
 
 func newFairUseGuard(cfg fairUseConfig, clock func() time.Time) *FairUseGuard {
@@ -468,8 +490,11 @@ func newFairUseGuard(cfg fairUseConfig, clock func() time.Time) *FairUseGuard {
 		persons:     make(map[string]*usageCounters),
 		keys:        make(map[string]*usageCounters),
 		ips:         make(map[string]*usageCounters),
+		clusters:    make(map[string]*usageCounters),
 		keyUAs:      make(map[string]*keyUATrack),
 		ipKeys:      make(map[string]*ipKeyTrack),
+		promptKeys:  make(map[string]*promptKeyTrack),
+		keyCluster:  make(map[string]string),
 		alertDedup:  make(map[string]time.Time),
 		stopCh:      make(chan struct{}),
 		flushDoneCh: make(chan struct{}),
@@ -567,6 +592,9 @@ func (fg *FairUseGuard) rolloverLocked(now time.Time) {
 	fg.persons = make(map[string]*usageCounters)
 	fg.keys = make(map[string]*usageCounters)
 	fg.ips = make(map[string]*usageCounters)
+	fg.clusters = make(map[string]*usageCounters)
+	fg.keyCluster = make(map[string]string)
+	fg.promptKeys = make(map[string]*promptKeyTrack)
 	fg.dirtyState = true
 }
 
@@ -614,6 +642,33 @@ func (fg *FairUseGuard) Admit(req FairUseRequest) FairUseDecision {
 	fg.mu.Lock()
 	defer fg.mu.Unlock()
 	fg.rolloverLocked(now)
+
+	// Prompt-fingerprint clusters merge daily person quota across IPs and keys.
+	if req.KeyHash != "" {
+		if clusterID := fg.keyCluster[req.KeyHash]; clusterID != "" {
+			cc := fg.clusters[clusterID]
+			if cc != nil && now.Before(cc.QuarantineTill) {
+				fg.blockedToday++
+				fg.dirtyState = true
+				return FairUseDecision{Allowed: false, Code: "prompt_cluster_limit", RetryAfterSec: secondsUntil(cc.QuarantineTill, now), ResetAt: cc.QuarantineTill,
+					Message: "【义父公益站风控】检测到多把密钥共享同一系统提示词指纹进行轮询，已合并共享单人日配额。"}
+			}
+			if cc != nil {
+				if cc.Requests >= fg.cfg.personDailyReqs {
+					fg.blockedToday++
+					fg.dirtyState = true
+					return FairUseDecision{Allowed: false, Code: "prompt_cluster_limit", RetryAfterSec: secondsUntil(resetAt, now), UsedReqs: cc.Requests, LimitReqs: fg.cfg.personDailyReqs, ResetAt: resetAt,
+						Message: "【义父公益站风控】检测到多把密钥共享同一系统提示词指纹进行轮询，已合并共享单人日配额。"}
+				}
+				if cc.EqTokens >= fg.cfg.personDailyEqTokens {
+					fg.blockedToday++
+					fg.dirtyState = true
+					return FairUseDecision{Allowed: false, Code: "prompt_cluster_limit", RetryAfterSec: secondsUntil(resetAt, now), UsedTokens: cc.EqTokens, LimitTokens: fg.cfg.personDailyEqTokens, ResetAt: resetAt,
+						Message: "【义父公益站风控】检测到多把密钥共享同一系统提示词指纹进行轮询，已合并共享单人日配额。"}
+				}
+			}
+		}
+	}
 
 	// 1. Check active anomaly quarantines first
 	if req.KeyHash != "" {
@@ -758,6 +813,9 @@ func (fg *FairUseGuard) Admit(req FairUseRequest) FairUseDecision {
 	}
 	if req.KeyHash != "" {
 		getOrCreateCounter(fg.keys, req.KeyHash, now).Requests++
+		if clusterID := fg.keyCluster[req.KeyHash]; clusterID != "" {
+			getOrCreateCounter(fg.clusters, clusterID, now).Requests++
+		}
 	}
 	if req.IP.Trackable {
 		getOrCreateCounter(fg.ips, req.IP.IPBucket, now).Requests++
@@ -778,6 +836,73 @@ func pruneTimes(ts []time.Time, cutoff time.Time) []time.Time {
 }
 
 func (fg *FairUseGuard) observeAnomaliesLocked(req FairUseRequest, now time.Time) FairUseDecision {
+	// A) The same long custom system prompt arriving with several keys across
+	// different IPs is merged into one daily person bucket.
+	if req.PromptFP != "" && req.KeyHash != "" && fg.keyCluster[req.KeyHash] == "" {
+		tr := fg.promptKeys[req.PromptFP]
+		if tr == nil {
+			if len(fg.promptKeys) >= maxFairUseBuckets {
+				fg.promptKeys = make(map[string]*promptKeyTrack)
+			}
+			tr = &promptKeyTrack{keyTimes: make(map[string][]time.Time)}
+			fg.promptKeys[req.PromptFP] = tr
+		}
+		cutoff := now.Add(-fg.cfg.promptClusterWindow)
+		tr.reqTimes = append(pruneTimes(tr.reqTimes, cutoff), now)
+		if len(tr.reqTimes) > maxFairUseBuckets {
+			tr.reqTimes = tr.reqTimes[len(tr.reqTimes)-maxFairUseBuckets:]
+		}
+		for key, times := range tr.keyTimes {
+			times = pruneTimes(times, cutoff)
+			if len(times) == 0 {
+				delete(tr.keyTimes, key)
+				continue
+			}
+			tr.keyTimes[key] = times
+		}
+		if _, exists := tr.keyTimes[req.KeyHash]; !exists && len(tr.keyTimes) >= maxFairUseBuckets {
+			var oldestKey string
+			var oldestSeen time.Time
+			for key, times := range tr.keyTimes {
+				if len(times) > 0 && (oldestKey == "" || times[len(times)-1].Before(oldestSeen)) {
+					oldestKey = key
+					oldestSeen = times[len(times)-1]
+				}
+			}
+			if oldestKey != "" {
+				delete(tr.keyTimes, oldestKey)
+			}
+		}
+		tr.keyTimes[req.KeyHash] = append(tr.keyTimes[req.KeyHash], now)
+		if len(tr.keyTimes[req.KeyHash]) > maxFairUseBuckets {
+			tr.keyTimes[req.KeyHash] = tr.keyTimes[req.KeyHash][len(tr.keyTimes[req.KeyHash])-maxFairUseBuckets:]
+		}
+		if len(tr.keyTimes) >= fg.cfg.promptClusterDistinctKeys && len(tr.reqTimes) >= fg.cfg.promptClusterMinReqs {
+			clusterID := "cluster:" + req.PromptFP
+			cc := getOrCreateCounter(fg.clusters, clusterID, now)
+			cc.QuarantineTill = now.Add(fg.cfg.promptClusterThrottleTTL)
+			keys := sortedPromptKeys(tr.keyTimes)
+			for _, key := range keys {
+				if len(fg.keyCluster) >= maxFairUseBuckets {
+					for old := range fg.keyCluster {
+						delete(fg.keyCluster, old)
+						break
+					}
+				}
+				fg.keyCluster[key] = clusterID
+			}
+			fg.recordAlertLocked(now, "prompt_fp_multi_key:"+req.PromptFP, FairUseAlert{
+				Kind: "prompt_fp_multi_key", Severity: "high", DetectedAt: now.UTC(),
+				KeyPrefixes: keys, WindowReqs: len(tr.reqTimes),
+				ActionTaken: fmt.Sprintf("cluster_and_cooldown_%dm", int(fg.cfg.promptClusterThrottleTTL/time.Minute)),
+				Summary:     fmt.Sprintf("系统提示词指纹 %s 在 15m 内由 %d 把密钥发送 %d 次请求，已合并共享单人日配额", req.PromptFP, len(keys), len(tr.reqTimes)),
+			})
+			fg.dirtyState = true
+			return FairUseDecision{Allowed: false, Code: "prompt_cluster_limit", RetryAfterSec: secondsUntil(cc.QuarantineTill, now), ResetAt: cc.QuarantineTill,
+				Message: "【义父公益站风控】检测到多把密钥共享同一系统提示词指纹进行轮询，已合并共享单人日配额。"}
+		}
+	}
+
 	// A) Single key mixing too many distinct UA families in 1h (relay resale signature)
 	if req.KeyHash != "" && req.UAFamily != "" {
 		tr := fg.keyUAs[req.KeyHash]
@@ -927,6 +1052,15 @@ func sortedKeys(m map[string]time.Time) []string {
 	return out
 }
 
+func sortedPromptKeys(m map[string][]time.Time) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
 func (fg *FairUseGuard) recordAlertLocked(now time.Time, dedupKey string, alert FairUseAlert) {
 	if prev, ok := fg.alertDedup[dedupKey]; ok && now.Sub(prev) < 15*time.Minute {
 		return
@@ -1031,6 +1165,11 @@ func (fg *FairUseGuard) RecordOutcome(req FairUseRequest, report UsageReport) {
 			if c := fg.keys[req.KeyHash]; c != nil && c.Requests > 0 {
 				c.Requests--
 			}
+			if clusterID := fg.keyCluster[req.KeyHash]; clusterID != "" {
+				if c := fg.clusters[clusterID]; c != nil && c.Requests > 0 {
+					c.Requests--
+				}
+			}
 		}
 		if req.IP.Trackable {
 			if c := fg.ips[req.IP.IPBucket]; c != nil && c.Requests > 0 {
@@ -1057,6 +1196,11 @@ func (fg *FairUseGuard) RecordOutcome(req FairUseRequest, report UsageReport) {
 	}
 	addTokens(fg.persons, req.PersonKey)
 	addTokens(fg.keys, req.KeyHash)
+	if req.KeyHash != "" {
+		if clusterID := fg.keyCluster[req.KeyHash]; clusterID != "" {
+			addTokens(fg.clusters, clusterID)
+		}
+	}
 	if req.IP.Trackable {
 		addTokens(fg.ips, req.IP.IPBucket)
 		if tr := fg.ipKeys[req.IP.IPBucket]; tr != nil {
@@ -1075,17 +1219,18 @@ func (fg *FairUseGuard) HealthSummary() map[string]any {
 	defer fg.mu.Unlock()
 	fg.rolloverLocked(now)
 	return map[string]any{
-		"enabled":              fg.cfg.enabled,
-		"day":                  fg.day,
-		"person_daily_reqs":    fg.cfg.personDailyReqs,
-		"person_daily_tokens":  fg.cfg.personDailyEqTokens,
-		"ip_daily_reqs":        fg.cfg.ipDailyReqs,
-		"ip_daily_tokens":      fg.cfg.ipDailyEqTokens,
-		"tracked_persons":      len(fg.persons),
-		"tracked_keys":         len(fg.keys),
-		"tracked_ips":          len(fg.ips),
-		"blocked_today":        fg.blockedToday,
-		"recent_alerts_stored": len(fg.alerts),
+		"enabled":                 fg.cfg.enabled,
+		"day":                     fg.day,
+		"person_daily_reqs":       fg.cfg.personDailyReqs,
+		"person_daily_tokens":     fg.cfg.personDailyEqTokens,
+		"ip_daily_reqs":           fg.cfg.ipDailyReqs,
+		"ip_daily_tokens":         fg.cfg.ipDailyEqTokens,
+		"tracked_persons":         len(fg.persons),
+		"tracked_keys":            len(fg.keys),
+		"tracked_ips":             len(fg.ips),
+		"tracked_prompt_clusters": len(fg.clusters),
+		"blocked_today":           fg.blockedToday,
+		"recent_alerts_stored":    len(fg.alerts),
 	}
 }
 
@@ -1104,6 +1249,9 @@ func (fg *FairUseGuard) loadFromDisk() {
 				}
 				if parsed.IPs != nil {
 					fg.ips = parsed.IPs
+				}
+				if parsed.Clusters != nil {
+					fg.clusters = parsed.Clusters
 				}
 				fg.blockedToday = parsed.BlockedToday
 			}
@@ -1139,6 +1287,7 @@ func (fg *FairUseGuard) FlushNow() {
 			Persons:      fg.persons,
 			Keys:         fg.keys,
 			IPs:          fg.ips,
+			Clusters:     fg.clusters,
 		}
 		if b, err := json.Marshal(snapshot); err == nil {
 			stateBytes = append(b, '\n')

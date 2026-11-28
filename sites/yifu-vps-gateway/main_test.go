@@ -207,6 +207,33 @@ func TestResponseAuthenticationAndForwardedHeadersPreserved(t *testing.T) {
 	}
 }
 
+func TestPromptPrefixReadPreservesLargeRequestBody(t *testing.T) {
+	want := `{"model":"test","messages":[{"role":"user","content":"` + strings.Repeat("x", 12000) + `"}]}`
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("upstream read body: %v", err)
+		}
+		if string(got) != want {
+			t.Errorf("upstream body length=%d want=%d", len(got), len(want))
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer up.Close()
+	target, _ := url.Parse(up.URL)
+	proxy := httptest.NewServer(handler(target, newGate()))
+	defer proxy.Close()
+	req, _ := http.NewRequest("POST", proxy.URL+"/v1/chat/completions", strings.NewReader(want))
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status=%d", res.StatusCode)
+	}
+}
+
 func TestOversizeRejectedBeforeUpstream(t *testing.T) {
 	var calls atomic.Int32
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1) }))

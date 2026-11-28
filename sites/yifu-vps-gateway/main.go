@@ -1,22 +1,26 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"os"
 	"os/signal"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 type gateConfig struct {
@@ -225,6 +229,87 @@ func countsTowardFairUse(r *http.Request) bool {
 	return inference(r)
 }
 
+var (
+	promptStringFieldRE = regexp.MustCompile(`(?s)"(?:instructions|system)"\s*:\s*"((?:\\.|[^"\\])*)"`)
+	promptSystemTextRE  = regexp.MustCompile(`(?s)"system"\s*:\s*\[[^\]]*?"text"\s*:\s*"((?:\\.|[^"\\])*)"`)
+	promptRoleContentRE = regexp.MustCompile(`(?s)\{[^{}]*?"role"\s*:\s*"(?:system|developer)"[^{}]*?"content"\s*:\s*"((?:\\.|[^"\\])*)"[^{}]*\}`)
+	promptContentRoleRE = regexp.MustCompile(`(?s)\{[^{}]*?"content"\s*:\s*"((?:\\.|[^"\\])*)"[^{}]*?"role"\s*:\s*"(?:system|developer)"[^{}]*\}`)
+)
+
+// extractPromptFingerprint reads only the already bounded request prefix. It
+// deliberately tolerates truncated JSON because the prefix is informational
+// and must never change request forwarding behavior.
+func extractPromptFingerprint(prefix []byte) string {
+	candidates := make([]string, 0, 4)
+	var root any
+	if json.Unmarshal(prefix, &root) == nil {
+		collectPromptCandidates(root, &candidates)
+	}
+	text := string(prefix)
+	for _, re := range []*regexp.Regexp{promptStringFieldRE, promptSystemTextRE, promptRoleContentRE, promptContentRoleRE} {
+		for _, match := range re.FindAllStringSubmatch(text, -1) {
+			if len(match) > 1 {
+				if value, err := strconv.Unquote(`"` + match[1] + `"`); err == nil {
+					candidates = append(candidates, value)
+				}
+			}
+		}
+	}
+	var best string
+	for _, candidate := range candidates {
+		normalized := strings.Join(strings.Fields(candidate), " ")
+		if utf8.RuneCountInString(normalized) >= 80 && len(normalized) > len(best) {
+			best = normalized
+		}
+	}
+	if best == "" {
+		return ""
+	}
+	if len(best) > 384 {
+		best = best[:384]
+	}
+	sum := sha256.Sum256([]byte(best))
+	return hex.EncodeToString(sum[:])[:16]
+}
+
+func collectPromptCandidates(value any, out *[]string) {
+	switch node := value.(type) {
+	case map[string]any:
+		if raw, ok := node["instructions"].(string); ok {
+			*out = append(*out, raw)
+		}
+		if raw, ok := node["system"].(string); ok {
+			*out = append(*out, raw)
+		}
+		if system, ok := node["system"].([]any); ok {
+			for _, item := range system {
+				if obj, ok := item.(map[string]any); ok {
+					if raw, ok := obj["text"].(string); ok {
+						*out = append(*out, raw)
+					}
+				}
+			}
+		}
+		if role, ok := node["role"].(string); ok && (role == "system" || role == "developer") {
+			if raw, ok := node["content"].(string); ok {
+				*out = append(*out, raw)
+			}
+		}
+		for _, child := range node {
+			collectPromptCandidates(child, out)
+		}
+	case []any:
+		for _, child := range node {
+			collectPromptCandidates(child, out)
+		}
+	}
+}
+
+type prefixedReadCloser struct {
+	io.Reader
+	io.Closer
+}
+
 func identity(r *http.Request) string {
 	value := strings.TrimSpace(r.Header.Get("Authorization"))
 	if fields := strings.Fields(value); len(fields) == 2 && strings.EqualFold(fields[0], "Bearer") {
@@ -333,9 +418,16 @@ func handlerWithFairUse(target *url.URL, g *gate, fu *FairUseGuard) http.Handler
 
 			ipInfo := resolveClientIP(r)
 			applyFairUse := fu != nil && countsTowardFairUse(r)
+			isWS := strings.EqualFold(r.Header.Get("Upgrade"), "websocket")
+			var promptPrefix []byte
+			if countsTowardFairUse(r) && !isWS && r.Body != nil {
+				promptPrefix, _ = io.ReadAll(io.LimitReader(r.Body, 8192))
+				r.Body = &prefixedReadCloser{Reader: io.MultiReader(bytes.NewReader(promptPrefix), r.Body), Closer: r.Body}
+			}
 			var fuReq FairUseRequest
 			if applyFairUse {
 				fuReq = fu.BuildRequest(r)
+				fuReq.PromptFP = extractPromptFingerprint(promptPrefix)
 				if dec := fu.Admit(fuReq); !dec.Allowed {
 					replyFairUse(w, dec)
 					return
@@ -352,7 +444,6 @@ func handlerWithFairUse(target *url.URL, g *gate, fu *FairUseGuard) http.Handler
 			}
 			defer release()
 
-			isWS := strings.EqualFold(r.Header.Get("Upgrade"), "websocket")
 			if applyFairUse && !fuReq.Exempt && !isWS {
 				tap := newUsageTapResponseWriter(w)
 				proxy.ServeHTTP(tap, r)
@@ -363,7 +454,8 @@ func handlerWithFairUse(target *url.URL, g *gate, fu *FairUseGuard) http.Handler
 				if reqBytes < 0 {
 					reqBytes = 0
 				}
-				fu.RecordOutcome(fuReq, tap.Finish(reqBytes))
+				report := tap.Finish(reqBytes)
+				fu.RecordOutcome(fuReq, report)
 				return
 			}
 		}
