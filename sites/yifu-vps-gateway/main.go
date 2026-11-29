@@ -217,24 +217,101 @@ func (g *gate) acquireWithIP(ctx context.Context, key string, ipBucket string) (
 
 func inference(r *http.Request) bool {
 	p := r.URL.Path
-	api := strings.HasPrefix(p, "/v1/") || strings.HasPrefix(p, "/v1beta/") || strings.HasPrefix(p, "/v1alpha/") || strings.HasPrefix(p, "/backend-api/codex/responses")
+	api := strings.HasPrefix(p, "/v1/") || strings.HasPrefix(p, "/v1beta/") || strings.HasPrefix(p, "/v1alpha/") || strings.HasPrefix(p, "/backend-api/codex/responses") ||
+		p == "/chat/completions" || p == "/responses" || p == "/responses/compact" || p == "/messages" || p == "/messages/count_tokens"
 	return api && (r.Method == http.MethodPost || strings.EqualFold(r.Header.Get("Upgrade"), "websocket"))
 }
 
 func countsTowardFairUse(r *http.Request) bool {
 	p := r.URL.Path
-	if p == "/v1/messages/count_tokens" || strings.HasSuffix(p, ":countTokens") {
+	if p == "/v1/messages/count_tokens" || p == "/messages/count_tokens" || strings.HasSuffix(p, ":countTokens") {
 		return false
 	}
 	return inference(r)
 }
 
 var (
+	modelFieldRE        = regexp.MustCompile(`"model"\s*:\s*"((?:\\.|[^"\\])*)"`)
 	promptStringFieldRE = regexp.MustCompile(`(?s)"(?:instructions|system)"\s*:\s*"((?:\\.|[^"\\])*)"`)
 	promptSystemTextRE  = regexp.MustCompile(`(?s)"system"\s*:\s*\[[^\]]*?"text"\s*:\s*"((?:\\.|[^"\\])*)"`)
 	promptRoleContentRE = regexp.MustCompile(`(?s)\{[^{}]*?"role"\s*:\s*"(?:system|developer)"[^{}]*?"content"\s*:\s*"((?:\\.|[^"\\])*)"[^{}]*\}`)
 	promptContentRoleRE = regexp.MustCompile(`(?s)\{[^{}]*?"content"\s*:\s*"((?:\\.|[^"\\])*)"[^{}]*?"role"\s*:\s*"(?:system|developer)"[^{}]*\}`)
 )
+
+func extractRequestedModel(prefix []byte) string {
+	if len(prefix) == 0 {
+		return ""
+	}
+	var obj struct {
+		Model string `json:"model"`
+	}
+	if json.Unmarshal(prefix, &obj) == nil && strings.TrimSpace(obj.Model) != "" {
+		return strings.TrimSpace(obj.Model)
+	}
+	if m := modelFieldRE.FindSubmatch(prefix); len(m) > 1 {
+		if value, err := strconv.Unquote(`"` + string(m[1]) + `"`); err == nil {
+			return strings.TrimSpace(value)
+		}
+	}
+	return ""
+}
+
+func loadDisabledModels() (map[string]struct{}, string) {
+	raw := strings.TrimSpace(os.Getenv("YIFU_DISABLED_MODELS"))
+	if raw == "" {
+		return nil, ""
+	}
+	set := make(map[string]struct{})
+	for _, part := range strings.Split(raw, ",") {
+		name := strings.ToLower(strings.TrimSpace(part))
+		if name != "" {
+			set[name] = struct{}{}
+		}
+	}
+	if len(set) == 0 {
+		return nil, ""
+	}
+	msg := strings.TrimSpace(os.Getenv("YIFU_DISABLED_MODEL_MESSAGE"))
+	if msg == "" {
+		msg = "【义父公益站提示】该模型因消耗倍率过高、短时间极易打空全站号池额度，已暂时下线。请切换使用 gpt-6.2-sol、gpt-6.1-sol、gpt-5.6-sol 或 deepseek-v4-1-flash-1017，感谢理解！"
+	}
+	return set, msg
+}
+
+func matchDisabledModel(model string, disabled map[string]struct{}) string {
+	if len(disabled) == 0 {
+		return ""
+	}
+	m := strings.ToLower(strings.TrimSpace(model))
+	if m == "" {
+		return ""
+	}
+	if _, ok := disabled[m]; ok {
+		return m
+	}
+	if idx := strings.IndexByte(m, '/'); idx >= 0 {
+		base := strings.TrimSpace(m[idx+1:])
+		if _, ok := disabled[base]; ok {
+			return base
+		}
+	}
+	return ""
+}
+
+func replyDisabledModel(w http.ResponseWriter, model, message string) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Yifu-Model-Disabled", model)
+	w.WriteHeader(http.StatusBadRequest)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"error": map[string]any{
+			"message": message,
+			"type":    "invalid_request_error",
+			"code":    "model_temporarily_disabled",
+			"param":   "model",
+		},
+	})
+}
 
 // extractPromptFingerprint reads only the already bounded request prefix. It
 // deliberately tolerates truncated JSON because the prefix is informational
@@ -382,6 +459,7 @@ func handlerWithFairUse(target *url.URL, g *gate, fu *FairUseGuard) http.Handler
 			reply(w, 502, "Upstream temporarily unavailable")
 		},
 	}
+	disabledModels, disabledModelMsg := loadDisabledModels()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Yifu-Admission", "v2")
 		if r.URL.Path == "/_gateway/healthz" && r.Method == http.MethodGet {
@@ -423,6 +501,10 @@ func handlerWithFairUse(target *url.URL, g *gate, fu *FairUseGuard) http.Handler
 			if countsTowardFairUse(r) && !isWS && r.Body != nil {
 				promptPrefix, _ = io.ReadAll(io.LimitReader(r.Body, 8192))
 				r.Body = &prefixedReadCloser{Reader: io.MultiReader(bytes.NewReader(promptPrefix), r.Body), Closer: r.Body}
+				if matched := matchDisabledModel(extractRequestedModel(promptPrefix), disabledModels); matched != "" {
+					replyDisabledModel(w, matched, disabledModelMsg)
+					return
+				}
 			}
 			var fuReq FairUseRequest
 			if applyFairUse {

@@ -369,3 +369,40 @@ func TestDefaultConfigHealthzAndEnvOverrides(t *testing.T) {
 		t.Fatalf("unexpected env config: %+v", envCfg)
 	}
 }
+
+func TestDisabledModelsReturnFriendlyError(t *testing.T) {
+	t.Setenv("YIFU_DISABLED_MODELS", "gpt-6.2-astra,gpt-6-astra")
+	t.Setenv("YIFU_DISABLED_MODEL_MESSAGE", "friendly disabled notice")
+	hits := 0
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		io.WriteString(w, `{"ok":true}`)
+	}))
+	defer up.Close()
+	target, _ := url.Parse(up.URL)
+	h := handler(target, smallTestGate())
+
+	for _, body := range []string{
+		`{"model":"gpt-6.2-astra","messages":[{"role":"user","content":"hi"}]}`,
+		`{"model":"codex/GPT-6.2-ASTRA","input":"hi"}`,
+		`{"model":"gpt-6-astra","messages":[{"role":"user","content":"hi"}]}`,
+	} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("POST", "http://gateway/v1/chat/completions", strings.NewReader(body)))
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for %s, got %d", body, w.Code)
+		}
+		if !strings.Contains(w.Body.String(), "friendly disabled notice") {
+			t.Fatalf("expected friendly notice in body, got %s", w.Body.String())
+		}
+	}
+	if hits != 0 {
+		t.Fatalf("disabled models reached upstream %d times", hits)
+	}
+
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("POST", "http://gateway/v1/chat/completions", strings.NewReader(`{"model":"gpt-6.2-sol","messages":[{"role":"user","content":"hi"}]}`)))
+	if w.Code != http.StatusOK || hits != 1 {
+		t.Fatalf("allowed model failed: status=%d hits=%d", w.Code, hits)
+	}
+}
