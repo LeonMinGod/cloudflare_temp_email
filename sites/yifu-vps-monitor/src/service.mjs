@@ -6,7 +6,7 @@ export function signature(secret, stamp, path, text) {
   return createHmac('sha256', secret).update(`lmg-vps-pool-v1\n${stamp}\nPOST\n${path}\n${text}`).digest('hex');
 }
 
-export function createCollector({ storage, secret, managementKey, cpaOrigin = 'http://127.0.0.1:8317', readRecordedUsage, readShameBoard, discoverApiKeys = true, fetcher = (url, init) => fetch(url, init), clock = () => Date.now() }) {
+export function createCollector({ storage, secret, managementKey, cpaOrigin = 'http://127.0.0.1:8317', readRecordedUsage, readShameBoard, dotBridge, discoverApiKeys = true, fetcher = (url, init) => fetch(url, init), clock = () => Date.now() }) {
   const env = { FREE_TOKEN_OPS_SECRET: secret, CPA_STATUS_MANAGEMENT_KEY: managementKey, CPA_STATUS_ORIGIN: cpaOrigin };
   const coordinatorOptions = { fetcher, clock, readRecordedUsage, discoverApiKeys };
   let coordinator = new PoolStatusCoordinator({ storage }, env, coordinatorOptions);
@@ -23,6 +23,10 @@ export function createCollector({ storage, secret, managementKey, cpaOrigin = 'h
   return {
     async fetch(request) {
       const path = new URL(request.url).pathname;
+      if (dotBridge && (path === '/_pool/audit' || path === '/_pool/ban')) {
+        const bridged = await dotBridge.fetch(request);
+        if (bridged) return bridged;
+      }
       if (request.method !== 'POST' || !['/_pool/status', '/_pool/seed'].includes(path)) return reply(404, { error: 'Not found' });
       const header = request.headers.get('X-Yifu-Pool') || '', match = header.match(/^(\d{13}):([a-f0-9]{64})$/);
       if (!match || Math.abs(clock() - Number(match[1])) > 30000) return reply(403, { error: 'Forbidden' });
